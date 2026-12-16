@@ -5,12 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.1.0] - 2026-12-16
+
+### Added
+- **Modo "Somente transcrições (gravações)"**: baixa as transcrições de todas as gravações da pasta e das subpastas em `.vtt` e/ou `.txt`, sem baixar os vídeos. Gera `_relatorio-transcricoes.csv` com a situação de cada gravação.
+- **Seleção do que baixar**: depois de listar, cada item pode ser marcado ou desmarcado, com filtro por nome ou pasta. Vale para os dois modos.
+- `transcripts.js`: conversão das transcrições e nomes dos arquivos de saída.
+- Testes automáticos em `tests/` (`node --test`).
+- **Limite de requisições do SharePoint** (`429`, `503` ou `Throttle.htm`): as chamadas à API são espaçadas em 1 segundo. Se o limite for atingido, a fila pausa em vez de insistir, e retoma sozinha quando o SharePoint informa o tempo de espera.
 
 ### Fixed
+- **Cancelar**: a tela terminava em "Concluído", contando como baixados os itens não processados. Agora mostra "Cancelado" e quantos ficaram de fora. O arquivo em download é interrompido na hora, em vez de seguir até o fim.
+- Arquivo vazio deixado por um download interrompido não é mais pulado por "Pular arquivos já existentes".
+- O tempo em pausa não entra mais no tempo decorrido, na velocidade média nem na estimativa.
 - **"Escolher pasta..." no Brave**: o clique mostrava `window.showDirectoryPicker is not a function`, porque o Brave desliga a File System Access API por padrão. Agora a tela explica como ativar (`brave://flags/#file-system-access-api`) ou indica usar Chrome/Edge.
 
 ### Changed
+- A versão mostrada na tela agora vem do `manifest.json`.
 - README: o Firefox foi removido dos navegadores suportados (não tem `showDirectoryPicker`) e o Brave foi incluído com a observação do flag.
 
 ## [2.0.1] - 2026-09-28

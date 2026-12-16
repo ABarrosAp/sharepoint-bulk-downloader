@@ -7,14 +7,26 @@
 let spTabId     = null;
 let spInfo      = null;
 let dirHandle   = null;
-let fileQueue   = [];
+let fileQueue   = [];          // tudo o que foi listado
+let selectedFiles = new Set(); // itens de fileQueue marcados para baixar
 let isRunning   = false;
 let isPaused    = false;
 let isCancelled = false;
+let downloadAbort = new AbortController(); // interrompe o arquivo em download ao cancelar
+let resumeAt    = null;   // retomada automática após limite do SharePoint (ms) ou null
 
 const session = {
-  totalFiles: 0, completedFiles: 0, failedFiles: 0, skippedFiles: 0, totalBytes: 0
+  totalFiles: 0, completedFiles: 0, failedFiles: 0, skippedFiles: 0, noTranscriptFiles: 0, totalBytes: 0
 };
+
+const REPORT_FILE_NAME = '_relatorio-transcricoes.csv';
+const REPORT_STATUS = {
+  pending: 'Não processada', ok: 'Baixada', skipped: 'Já existia',
+  'no-transcript': 'Sem transcrição', failed: 'Falha', unselected: 'Não selecionada'
+};
+
+let queueMode        = 'files';    // modo em que a fila atual foi listada
+let transcriptReport = new Map();  // localPath → linha do relatório; sobrevive a "Tentar novamente"
 
 let completedEntries = [];  // { name, localPath, size, status, error, time }
 let failedEntries    = [];  // same shape — used for retry
@@ -30,9 +42,15 @@ const speedTracker = (() => {
   let samples   = [];   // [{ time, cumBytes }]
   let cumBytes  = 0;
   let startTime = null;
+  let pausedAt  = null;
+
+  // Tempo de execução, sem contar as pausas
+  const elapsedSeconds = () => (startTime ? ((pausedAt ?? Date.now()) - startTime) / 1000 : 0);
 
   return {
-    reset() { samples = []; cumBytes = 0; startTime = Date.now(); },
+    reset() { samples = []; cumBytes = 0; startTime = Date.now(); pausedAt = null; },
+    pause()  { pausedAt ??= Date.now(); },
+    resume() { if (pausedAt) startTime += Date.now() - pausedAt; pausedAt = null; },
     record(bytes) {
       cumBytes += bytes;
       const now = Date.now();
@@ -47,12 +65,11 @@ const speedTracker = (() => {
       return dt > 0.2 ? (l.bytes - f.bytes) / dt : 0;
     },
     avgSpeed() {
-      if (!startTime || cumBytes === 0) return 0;
-      const dt = (Date.now() - startTime) / 1000;
+      const dt = elapsedSeconds();
       return dt > 0 ? cumBytes / dt : 0;
     },
     total()   { return cumBytes; },
-    elapsed() { return startTime ? (Date.now() - startTime) / 1000 : 0; }
+    elapsed: elapsedSeconds
   };
 })();
 
@@ -115,13 +132,15 @@ function renderCompletedEntry(entry) {
   const list = document.getElementById('completed-list');
   if (!list) return;
 
-  const icon    = { ok: '✓', failed: '✗', skipped: '–' }[entry.status];
-  const cls     = { ok: 'ci-ok', failed: 'ci-fail', skipped: 'ci-skip' }[entry.status];
+  const icon    = { ok: '✓', failed: '✗', skipped: '–', 'no-transcript': '○' }[entry.status];
+  const cls     = { ok: 'ci-ok', failed: 'ci-fail', skipped: 'ci-skip', 'no-transcript': 'ci-none' }[entry.status];
   const t       = new Date(entry.time).toLocaleTimeString('pt-BR');
 
   const d = document.createElement('div');
   d.className = `completed-item ${cls}`;
-  d.title = entry.status === 'failed' ? `ERRO: ${entry.error}` : entry.localPath;
+  d.title = entry.status === 'failed' ? `ERRO: ${entry.error}`
+    : entry.status === 'no-transcript' ? `Sem transcrição: ${entry.localPath}`
+    : entry.localPath;
   d.innerHTML =
     `<span class="ci-icon">${icon}</span>` +
     `<span class="ci-path">${esc(entry.localPath)}</span>` +
@@ -135,8 +154,10 @@ function updateCompletedSummary() {
   const ok      = completedEntries.filter(e => e.status === 'ok').length;
   const failed  = completedEntries.filter(e => e.status === 'failed').length;
   const skipped = completedEntries.filter(e => e.status === 'skipped').length;
+  const none    = completedEntries.filter(e => e.status === 'no-transcript').length;
   setText('completed-summary',
-    `${ok} ok${failed > 0 ? ` · ${failed} falha(s)` : ''}${skipped > 0 ? ` · ${skipped} ignorado(s)` : ''}`
+    `${ok} ok${failed > 0 ? ` · ${failed} falha(s)` : ''}${skipped > 0 ? ` · ${skipped} ignorado(s)` : ''}` +
+    (none > 0 ? ` · ${none} sem transcrição` : '')
   );
 }
 
@@ -145,7 +166,9 @@ function updateCompletedSummary() {
 // ============================================================
 
 document.addEventListener('DOMContentLoaded', async () => {
+  setText('app-version', `v${chrome.runtime.getManifest().version}`);
   setupButtons();
+  updateModeUI();
   await loadSharePointTabs();
   await tryRestoreDirectory();
 });
@@ -154,7 +177,9 @@ function setupButtons() {
   on('btn-refresh-tabs',  loadSharePointTabs);
   on('btn-pick-dir',      pickDirectory);
   on('btn-scan',          scanFiles);
-  on('btn-start',         startDownloads);
+  on('btn-start',         () => startDownloads(fileQueue.filter(file => selectedFiles.has(file))));
+  on('btn-select-all',    () => selectFiltered(true));
+  on('btn-select-none',   () => selectFiltered(false));
   on('btn-pause',         pauseDownloads);
   on('btn-resume',        resumeDownloads);
   on('btn-cancel',        cancelDownloads);
@@ -163,6 +188,12 @@ function setupButtons() {
   on('btn-export-log',    exportLog);
   on('btn-clear-log',     clearLog);
   on('btn-retry-failed',  retryFailed);
+
+  document.getElementById('file-filter').addEventListener('input', renderFileList);
+
+  document.querySelectorAll('input[name="download-mode"]').forEach(input =>
+    input.addEventListener('change', onModeChange)
+  );
 
   document.querySelectorAll('.tab-nav-btn').forEach(btn =>
     btn.addEventListener('click', () => switchTab(btn.dataset.tab))
@@ -323,6 +354,40 @@ function updateSubfolderHint() {
 document.addEventListener('input', e => { if (e.target.id === 'local-folder') updateSubfolderHint(); });
 
 // ============================================================
+// Modo de download
+// ============================================================
+
+const selectedMode = () => document.querySelector('input[name="download-mode"]:checked').value;
+
+const selectedFormats = () =>
+  [...document.querySelectorAll('input[name="transcript-format"]:checked')].map(input => input.value);
+
+function updateModeUI() {
+  document.getElementById('transcript-options').classList.toggle('hidden', selectedMode() !== 'transcripts');
+}
+
+// A fila é montada conforme o modo, então trocar de modo exige listar de novo.
+function onModeChange() {
+  updateModeUI();
+  if (!fileQueue.length) return;
+  fileQueue = [];
+  selectedFiles = new Set();
+  failedEntries = [];
+  updateSelectionUI();
+  hide('panel-files');
+  hide('panel-progress');
+  show('panel-empty');
+  setStatus('Modo alterado. Liste os arquivos novamente.');
+}
+
+/** Só as gravações, com o nome de saída já definido. O tamanho do vídeo não conta. */
+function toTranscriptQueue(files) {
+  const recordings = files.filter(file => Transcripts.isRecording(file.name));
+  const bases = Transcripts.outputBases(recordings.map(file => file.localPath));
+  return recordings.map((file, i) => ({ ...file, size: 0, siteUrl: spInfo.siteUrl, outputBase: bases[i] }));
+}
+
+// ============================================================
 // File scanning
 // ============================================================
 
@@ -335,7 +400,10 @@ async function scanFiles() {
   const localFolder = document.getElementById('local-folder').value.trim() || 'SharePoint-Download';
   const includeSubs = document.getElementById('include-subfolders').checked;
 
+  const mode = selectedMode();
+
   setScanLoading(true);
+  disable('download-mode');
   hide('panel-files');
   setText('badge-queue', '0');
   setStatus('Listando arquivos...');
@@ -355,14 +423,25 @@ async function scanFiles() {
       folderPath: spInfo.folderPath, localFolder, includeSubfolders: includeSubs
     });
 
-    if (!result?.success) throw new Error(result?.error || 'Falha desconhecida');
+    assertContentSuccess(result);
 
-    fileQueue = result.files;
-    renderFileList(fileQueue);
-    setStatus(`${fileQueue.length} arquivo(s) encontrado(s). Pronto para baixar.`, 'ok');
-    enable('btn-start');
+    queueMode = mode;
+    fileQueue = mode === 'transcripts' ? toTranscriptQueue(result.files) : result.files;
+    transcriptReport = new Map();
+    selectedFiles = new Set(fileQueue);
+    showQueue();
 
-    addLog('info', `Listagem concluída: ${fileQueue.length} arquivo(s)`,
+    const found = mode === 'transcripts'
+      ? `${fileQueue.length} gravação(ões) em ${result.files.length} arquivo(s)`
+      : `${fileQueue.length} arquivo(s)`;
+
+    if (fileQueue.length) {
+      setStatus(`Encontrado: ${found}. Desmarque o que não quiser baixar.`, 'ok');
+    } else {
+      setStatus(`Nada para baixar: ${found}.`, 'warn');
+    }
+
+    addLog('info', `Listagem concluída: ${found}`,
       `Pasta: ${spInfo.folderPath} · Subpastas: ${includeSubs ? 'sim' : 'não'}`);
   } catch (err) {
     setStatus('Erro ao listar: ' + err.message, 'error');
@@ -370,44 +449,96 @@ async function scanFiles() {
   } finally {
     chrome.runtime.onMessage.removeListener(onScanProgress);
     setScanLoading(false);
+    enable('download-mode');
   }
 }
 
-function renderFileList(files) {
-  setText('file-count', files.length);
-  const totalBytes = files.reduce((s, f) => s + (f.size || 0), 0);
-  document.getElementById('total-size').textContent = totalBytes > 0 ? `(${formatSize(totalBytes)} total)` : '';
+// ============================================================
+// Fila e seleção
+// ============================================================
 
-  const listEl = document.getElementById('file-list');
-  listEl.innerHTML = '';
-  const MAX = 500;
-  files.slice(0, MAX).forEach(f => {
-    const d = document.createElement('div');
-    d.className = 'file-item';
-    d.textContent = f.localPath;
-    d.title = f.url;
-    listEl.appendChild(d);
-  });
-  if (files.length > MAX) {
-    const d = document.createElement('div');
-    d.className = 'file-item more';
-    d.textContent = `... e mais ${files.length - MAX} arquivo(s) não exibidos`;
-    listEl.appendChild(d);
-  }
+const MAX_VISIBLE_FILES = 500;
 
+const normalizeText = text => text.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+
+/** Itens que combinam com o filtro, inclusive os que passam do limite exibido. */
+function filteredFiles() {
+  const term = normalizeText(document.getElementById('file-filter').value.trim());
+  return term ? fileQueue.filter(file => normalizeText(file.localPath).includes(term)) : fileQueue;
+}
+
+function showQueue() {
+  document.getElementById('file-filter').value = '';
+  renderFileList();
   hide('panel-empty');
   show('panel-files');
-  setText('badge-queue', files.length);
   switchTab('queue');
+}
+
+function renderFileList() {
+  const files  = filteredFiles();
+  const listEl = document.getElementById('file-list');
+  listEl.innerHTML = '';
+
+  files.slice(0, MAX_VISIBLE_FILES).forEach(file => {
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = selectedFiles.has(file);
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) selectedFiles.add(file); else selectedFiles.delete(file);
+      updateSelectionUI();
+    });
+
+    const path = document.createElement('span');
+    path.className = 'file-path';
+    path.textContent = file.localPath;
+
+    const row = document.createElement('label');
+    row.className = 'file-item';
+    row.title = file.localPath;
+    row.append(checkbox, path);
+    listEl.appendChild(row);
+  });
+
+  if (!files.length || files.length > MAX_VISIBLE_FILES) {
+    const note = document.createElement('div');
+    note.className = 'file-item more';
+    note.textContent = files.length
+      ? `... e mais ${files.length - MAX_VISIBLE_FILES} não exibido(s). Use o filtro para encontrá-los.`
+      : 'Nenhum item combina com o filtro.';
+    listEl.appendChild(note);
+  }
+  updateSelectionUI();
+}
+
+/** Marca ou desmarca tudo o que combina com o filtro atual. */
+function selectFiltered(selected) {
+  filteredFiles().forEach(file => (selected ? selectedFiles.add(file) : selectedFiles.delete(file)));
+  renderFileList();
+}
+
+function updateSelectionUI() {
+  const totalBytes = [...selectedFiles].reduce((sum, file) => sum + (file.size || 0), 0);
+  setText('selected-count', selectedFiles.size);
+  setText('file-count', fileQueue.length);
+  setText('total-size', totalBytes > 0 ? `(${formatSize(totalBytes)})` : '');
+  setText('badge-queue', selectedFiles.size);
+  document.getElementById('btn-start').disabled = isRunning || !selectedFiles.size;
 }
 
 // ============================================================
 // Downloads
 // ============================================================
 
-async function startDownloads() {
+async function startDownloads(queue) {
   if (!dirHandle) { setStatus('Selecione uma pasta de destino primeiro.', 'error'); return; }
-  if (!fileQueue.length) return;
+  if (isRunning || !queue.length) return;
+
+  const formats = selectedFormats();
+  if (queueMode === 'transcripts' && !formats.length) {
+    setStatus('Escolha ao menos um formato de transcrição (.vtt ou .txt).', 'error');
+    return;
+  }
 
   if ((await dirHandle.requestPermission({ mode: 'readwrite' })) !== 'granted') {
     setStatus('Permissão de escrita negada. Selecione a pasta novamente.', 'error');
@@ -415,13 +546,13 @@ async function startDownloads() {
   }
 
   const skipExisting = document.getElementById('skip-existing').checked;
-  const queue = [...fileQueue];
 
   // Reset session state
   session.totalFiles    = queue.length;
   session.completedFiles = 0;
   session.failedFiles   = 0;
   session.skippedFiles  = 0;
+  session.noTranscriptFiles = 0;
   session.totalBytes    = queue.reduce((s, f) => s + (f.size || 0), 0);
 
   completedEntries = []; failedEntries = [];
@@ -435,9 +566,12 @@ async function startDownloads() {
   updateCompletedSummary();
 
   speedTracker.reset();
-  isRunning = true; isPaused = false; isCancelled = false;
+  isRunning = true; isPaused = false; isCancelled = false; resumeAt = null;
+  downloadAbort = new AbortController();
 
-  disable('btn-scan'); disable('btn-start');
+  disable('btn-scan'); disable('btn-start'); disable('download-mode'); disable('queue-selection');
+  hide('stats-failed');
+  document.getElementById('progress-fill').classList.remove('done');
   show('panel-progress'); show('btn-pause'); show('btn-cancel');
   hide('panel-empty');
 
@@ -447,27 +581,35 @@ async function startDownloads() {
     `${queue.length} arquivo(s) · ${formatSize(session.totalBytes)} · Destino: ${dirHandle.name}`);
   setStatus(`Baixando para ${dirHandle.name}...`);
 
+  const processItem = queueMode === 'transcripts'
+    ? file => processTranscript(file, formats, skipExisting)
+    : file => processFile(file, skipExisting);
+
+  if (queueMode === 'transcripts') {
+    queue.filter(file => !transcriptReport.has(file.localPath)).forEach(file => reportTranscript(file, 'pending'));
+  }
+
   for (let i = 0; i < queue.length; i++) {
     if (isCancelled) break;
-    while (isPaused) await delay(300);
+    while (isPaused) {
+      if (resumeAt && Date.now() >= resumeAt) resumeDownloads();
+      await delay(300);
+    }
     if (isCancelled) break;
 
     const file = queue[i];
     updateCurrentFile(file.name, i + 1, queue.length);
 
     try {
-      if (skipExisting && await fileExistsInDir(dirHandle, file.localPath)) {
-        session.skippedFiles++;
-        session.completedFiles++;
-        addCompleted(file, 'skipped');
-        addLog('info', `Ignorado (já existe): ${file.name}`);
-      } else {
-        await downloadAndWrite(dirHandle, file.url, file.localPath, bytes => speedTracker.record(bytes));
-        session.completedFiles++;
-        addCompleted(file, 'ok');
-        addLog('success', `OK: ${file.name}`, formatSize(file.size || 0));
-      }
+      recordResult(file, await processItem(file));
     } catch (err) {
+      if (isCancelled && err.name === 'AbortError') break;
+      if (err instanceof Throttle.ThrottledError) {
+        pauseForThrottle(err);
+        i--; // repete este item quando retomar
+        continue;
+      }
+      if (queueMode === 'transcripts') reportTranscript(file, 'failed', { error: err.message });
       session.failedFiles++;
       session.completedFiles++;
       addCompleted(file, 'failed', err.message);
@@ -477,25 +619,112 @@ async function startDownloads() {
     updateOverallProgress();
   }
 
-  stopStatsInterval();
+  if (queueMode === 'transcripts') await saveTranscriptReport();
+
   isRunning = false;
-  onComplete();
+  finishDownloads();
 }
 
-async function downloadAndWrite(dirHandle, url, localPath, onChunk) {
-  const response = await fetch(url, { credentials: 'include' });
-  if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
+/** Contabiliza e mostra um item que terminou sem erro. */
+function recordResult(file, { status, size = 0 }) {
+  session.completedFiles++;
+  addCompleted({ ...file, size: size || file.size }, status);
 
-  const contentLength = parseInt(response.headers.get('content-length') || '0', 10);
+  if (status === 'skipped') {
+    session.skippedFiles++;
+    addLog('info', `Ignorado (já existe): ${file.name}`);
+  } else if (status === 'no-transcript') {
+    session.noTranscriptFiles++;
+    addLog('warn', `Sem transcrição: ${file.name}`);
+  } else {
+    addLog('success', `OK: ${file.name}`, formatSize(size));
+  }
+}
 
-  // Navigate/create directory structure
+async function processFile(file, skipExisting) {
+  if (skipExisting && await fileExistsInDir(dirHandle, file.localPath)) return { status: 'skipped' };
+  await downloadAndWrite(dirHandle, file.url, file.localPath, bytes => speedTracker.record(bytes), downloadAbort.signal);
+  return { status: 'ok', size: file.size };
+}
+
+// ============================================================
+// Transcrições
+// ============================================================
+
+async function processTranscript(file, formats, skipExisting) {
+  if (skipExisting && await allExistInDir(dirHandle, Transcripts.mainOutputPaths(file.outputBase, formats))) {
+    reportTranscript(file, 'skipped');
+    return { status: 'skipped' };
+  }
+
+  const result = await sendToContent(spTabId, {
+    type: 'FETCH_TRANSCRIPTS', siteUrl: file.siteUrl, listId: file.listId, uniqueId: file.uniqueId
+  });
+  assertContentSuccess(result);
+
+  if (!result.transcripts.length) {
+    reportTranscript(file, 'no-transcript');
+    return { status: 'no-transcript' };
+  }
+
+  let size = 0;
+  for (const output of Transcripts.buildOutputs(file.outputBase, result.transcripts, formats)) {
+    size += await writeText(dirHandle, output.path, output.content);
+  }
+  speedTracker.record(size);
+  reportTranscript(file, 'ok', { languages: result.transcripts.map(transcript => transcript.language) });
+  return { status: 'ok', size };
+}
+
+function reportTranscript(file, status, details = {}) {
+  transcriptReport.set(file.localPath, { path: file.localPath, status: REPORT_STATUS[status], ...details });
+}
+
+async function saveTranscriptReport() {
+  const folder = fileQueue[0].localPath.split('/')[0];
+  const rows   = fileQueue.map(file =>
+    transcriptReport.get(file.localPath) || { path: file.localPath, status: REPORT_STATUS.unselected });
+  const path   = `${folder}/${REPORT_FILE_NAME}`;
+  try {
+    await writeText(dirHandle, path, Transcripts.toReportCsv(rows));
+    addLog('info', `Relatório salvo: ${path}`);
+  } catch (err) {
+    addLog('error', `Falha ao salvar o relatório: ${path}`, err.message);
+  }
+}
+
+// ============================================================
+// Gravação em disco
+// ============================================================
+
+/** Abre um arquivo para escrita, criando as pastas do caminho. */
+async function openWritable(dirHandle, localPath) {
   const parts = localPath.split('/').filter(Boolean);
   let cur = dirHandle;
   for (let i = 0; i < parts.length - 1; i++) {
     cur = await cur.getDirectoryHandle(parts[i], { create: true });
   }
   const fileHandle = await cur.getFileHandle(parts[parts.length - 1], { create: true });
-  const writable   = await fileHandle.createWritable();
+  return fileHandle.createWritable();
+}
+
+/** Grava texto em UTF-8 e devolve o tamanho em bytes. */
+async function writeText(dirHandle, localPath, text) {
+  const blob     = new Blob([text]);
+  const writable = await openWritable(dirHandle, localPath);
+  await writable.write(blob);
+  await writable.close();
+  return blob.size;
+}
+
+async function downloadAndWrite(dirHandle, url, localPath, onChunk, signal) {
+  const response = await fetch(url, { credentials: 'include', signal });
+  Throttle.assertNotThrottled(response);
+  if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
+
+  const contentLength = parseInt(response.headers.get('content-length') || '0', 10);
+
+  const writable = await openWritable(dirHandle, localPath);
 
   if (response.body) {
     let fileBytes = 0;
@@ -507,7 +736,7 @@ async function downloadAndWrite(dirHandle, url, localPath, onChunk) {
         controller.enqueue(chunk);
       }
     });
-    await response.body.pipeThrough(progressStream).pipeTo(writable);
+    await response.body.pipeThrough(progressStream).pipeTo(writable, { signal });
   } else {
     const blob = await response.blob();
     onChunk(blob.size);
@@ -517,14 +746,25 @@ async function downloadAndWrite(dirHandle, url, localPath, onChunk) {
   }
 }
 
+/**
+ * Um arquivo vazio não conta como existente: é o que sobra quando um download é
+ * interrompido, já que o conteúdo só vai para o arquivo final quando termina.
+ */
 async function fileExistsInDir(dirHandle, localPath) {
   const parts = localPath.split('/').filter(Boolean);
   let cur = dirHandle;
   try {
     for (let i = 0; i < parts.length - 1; i++) cur = await cur.getDirectoryHandle(parts[i]);
-    await cur.getFileHandle(parts[parts.length - 1]);
-    return true;
+    const fileHandle = await cur.getFileHandle(parts[parts.length - 1]);
+    return (await fileHandle.getFile()).size > 0;
   } catch (_) { return false; }
+}
+
+async function allExistInDir(dirHandle, localPaths) {
+  for (const localPath of localPaths) {
+    if (!await fileExistsInDir(dirHandle, localPath)) return false;
+  }
+  return true;
 }
 
 // ============================================================
@@ -533,65 +773,86 @@ async function fileExistsInDir(dirHandle, localPath) {
 
 function pauseDownloads() {
   isPaused = true;
+  speedTracker.pause();
   hide('btn-pause'); show('btn-resume');
   setText('progress-title', 'Pausado');
   setStatus('Pausado — o arquivo atual será concluído antes de parar.');
   addLog('warn', 'Download pausado');
 }
 
+/** Pausa a fila; retoma sozinha se o SharePoint informou quanto esperar. */
+function pauseForThrottle(err) {
+  if (isCancelled) return;
+  const pausedByUser = isPaused; // uma pausa manual nunca é desfeita sozinha
+  if (!pausedByUser) pauseDownloads();
+  resumeAt = err.retryAfterSeconds && !pausedByUser ? Date.now() + err.retryAfterSeconds * 1000 : null;
+  setText('progress-title', 'Pausado pelo limite do SharePoint');
+  setStatus(err.message + (resumeAt ? ' O download continua sozinho.' : ' Depois clique em Continuar.'), 'warn');
+  addLog('warn', 'Limite do SharePoint', err.message);
+}
+
 function resumeDownloads() {
   isPaused = false;
+  resumeAt = null;
+  speedTracker.resume();
   hide('btn-resume'); show('btn-pause');
   setText('progress-title', 'Baixando...');
   addLog('info', 'Download retomado');
 }
 
+/**
+ * Só sinaliza o cancelamento. Quem encerra é o laço de startDownloads, para
+ * haver um único fim de execução. O arquivo em download é abortado na hora.
+ */
 function cancelDownloads() {
   if (!confirm('Cancelar todos os downloads restantes?')) return;
-  isCancelled = true; isPaused = false; isRunning = false;
-  stopStatsInterval();
+  isCancelled = true; isPaused = false;
+  downloadAbort.abort();
   hide('btn-pause'); hide('btn-resume'); hide('btn-cancel');
-  enable('btn-scan'); enable('btn-start');
-  setText('progress-title', 'Cancelado');
-  setText('current-file-label', '');
-  hide('file-progress-wrap');
-  addLog('warn', 'Download cancelado',
-    `${session.completedFiles} processados · ${session.failedFiles} falhas`);
-  setStatus(`Cancelado. ${session.completedFiles} arquivo(s) processado(s).`);
+  setText('progress-title', 'Cancelando...');
+  setStatus('Cancelando...');
 }
 
-function onComplete() {
+/** Encerra a execução na tela, tenha ela terminado ou sido cancelada. */
+function finishDownloads() {
   stopStatsInterval();
   hide('btn-pause'); hide('btn-resume'); hide('btn-cancel');
-  enable('btn-scan');
-
-  document.getElementById('progress-fill').style.width = '100%';
-  document.getElementById('progress-fill').classList.add('done');
-  setText('current-file-label', 'Concluído!');
   hide('file-progress-wrap');
+  enable('btn-scan');
+  enable('download-mode');
+  enable('queue-selection');
+  updateSelectionUI();
 
-  const { totalFiles, failedFiles, skippedFiles } = session;
-  const ok = totalFiles - failedFiles - skippedFiles;
+  const { totalFiles, completedFiles, failedFiles, skippedFiles, noTranscriptFiles } = session;
+  const pending = totalFiles - completedFiles;
+  const ok      = completedFiles - failedFiles - skippedFiles - noTranscriptFiles;
+  const outcome = isCancelled ? 'Cancelado' : 'Concluído';
 
-  setText('progress-title', failedFiles > 0 ? `Concluído com ${failedFiles} falha(s)` : 'Concluído!');
+  const summary = [
+    `${ok} ok`,
+    failedFiles       > 0 && `${failedFiles} falha(s)`,
+    skippedFiles      > 0 && `${skippedFiles} já existia(m)`,
+    noTranscriptFiles > 0 && `${noTranscriptFiles} sem transcrição`,
+    pending           > 0 && `${pending} não processado(s)`
+  ].filter(Boolean).join(' · ');
 
-  addLog(failedFiles > 0 ? 'warn' : 'success', 'Download concluído',
-    `${ok} ok · ${failedFiles} falhas · ${skippedFiles} ignorados · ` +
-    `Tempo: ${formatDuration(speedTracker.elapsed())} · Vel. média: ${formatSpeed(speedTracker.avgSpeed())}`);
+  const needsAttention = isCancelled || failedFiles > 0;
 
-  updateStatsUI(true);
-  setStatus(failedFiles > 0
-    ? `Concluído com ${failedFiles} falha(s). ${ok} baixados.`
-    : `Todos os ${totalFiles} arquivo(s) baixados com sucesso!`, failedFiles > 0 ? 'warn' : 'ok');
+  updateStatsUI(outcome);
+  document.getElementById('progress-fill').classList.toggle('done', !isCancelled);
+  setText('progress-title', outcome);
+  setText('current-file-label', '');
+  setStatus(`${outcome}: ${summary}.` +
+    (queueMode === 'transcripts' ? ` Detalhes em ${REPORT_FILE_NAME}.` : ''), needsAttention ? 'warn' : 'ok');
+  addLog(needsAttention ? 'warn' : 'success', `Download ${outcome.toLowerCase()}`,
+    `${summary} · Tempo: ${formatDuration(speedTracker.elapsed())} · Vel. média: ${formatSpeed(speedTracker.avgSpeed())}`);
 
   switchTab('completed');
 }
 
 async function retryFailed() {
   if (!failedEntries.length) return;
-  fileQueue = [...failedEntries];
-  addLog('info', `Retentando ${fileQueue.length} arquivo(s) com falha`);
-  await startDownloads();
+  await startDownloads([...failedEntries]);
 }
 
 // ============================================================
@@ -600,40 +861,45 @@ async function retryFailed() {
 
 function startStatsInterval() {
   stopStatsInterval();
-  statsInterval = setInterval(() => updateStatsUI(false), 500);
+  statsInterval = setInterval(() => updateStatsUI(), 500);
 }
 
 function stopStatsInterval() {
   if (statsInterval) { clearInterval(statsInterval); statsInterval = null; }
 }
 
-function updateStatsUI(final = false) {
+/** outcome: texto final ("Concluído" ou "Cancelado"), ou null durante o download. */
+function updateStatsUI(outcome = null) {
   const speed   = speedTracker.speed();
   const avg     = speedTracker.avgSpeed();
   const elapsed = speedTracker.elapsed();
   const downloaded = speedTracker.total();
   const remaining  = Math.max(0, session.totalBytes - downloaded);
-  const eta = (speed > 0 && remaining > 0) ? remaining / speed : null;
-
   const done  = session.completedFiles;
   const total = session.totalFiles;
+
+  // Transcrições não têm tamanho conhecido antes do download: estima pela quantidade.
+  const etaByCount = (done > 0 && done < total) ? elapsed / done * (total - done) : null;
+  const etaBySize  = (speed > 0 && remaining > 0) ? remaining / speed : null;
+  const eta        = queueMode === 'transcripts' ? etaByCount : etaBySize;
+
   const pct   = total > 0 ? Math.round((done / total) * 100) : 0;
 
-  if (!final) {
-    document.getElementById('progress-fill').style.width = `${pct}%`;
-    setText('pct-label', `${pct}%`);
-  }
+  document.getElementById('progress-fill').style.width = `${pct}%`;
+  setText('pct-label', `${pct}%`);
 
   // Stats grid
-  setText('stat-speed',      final ? '—' : formatSpeed(speed));
-  setText('stat-eta',        final ? 'Concluído' : (eta !== null ? '~' + formatDuration(eta) : '—'));
+  setText('stat-speed',      outcome ? '—' : formatSpeed(speed));
+  setText('stat-eta',        outcome || (eta !== null && !isPaused ? '~' + formatDuration(eta) : '—'));
   setText('stat-elapsed',    formatDuration(elapsed));
-  setText('stat-downloaded', `${formatSize(downloaded)} / ${formatSize(session.totalBytes)}`);
+  setText('stat-downloaded', session.totalBytes > 0
+    ? `${formatSize(downloaded)} / ${formatSize(session.totalBytes)}`
+    : formatSize(downloaded));
   setText('stat-files',      `${done} / ${total}`);
   setText('stat-avg-speed',  formatSpeed(avg));
 
   // Summary chips
-  const ok     = done - session.failedFiles;
+  const ok     = done - session.failedFiles - session.noTranscriptFiles;
   const failed = session.failedFiles;
   setText('stats-completed', `${ok} ok${session.skippedFiles > 0 ? ` (${session.skippedFiles} ignorados)` : ''}`);
   setText('stats-remaining', `${total - done} restantes`);
@@ -656,7 +922,7 @@ function updateFileProgress(bytes, total) {
   setText('file-pct-label', `${formatSize(bytes)} / ${formatSize(total)} · ${pct}%`);
 }
 
-function updateOverallProgress() { updateStatsUI(false); }
+function updateOverallProgress() { updateStatsUI(); }
 
 // ============================================================
 // Log export / clear
@@ -756,6 +1022,13 @@ function disable(id){ const e = document.getElementById(id); if (e) e.disabled =
 function on(id, fn) { document.getElementById(id)?.addEventListener('click', fn); }
 function delay(ms)  { return new Promise(r => setTimeout(r, ms)); }
 
+/** Converte a resposta de erro do content script de volta em exceção. */
+function assertContentSuccess(result) {
+  if (result?.success) return;
+  if (result?.throttled) throw new Throttle.ThrottledError(result.retryAfterSeconds);
+  throw new Error(result?.error || 'Falha desconhecida');
+}
+
 function sendToContent(tabId, message) {
   return new Promise((resolve, reject) => {
     chrome.tabs.sendMessage(tabId, message, r => {
@@ -768,7 +1041,7 @@ function sendToContent(tabId, message) {
 async function ensureContentScript(tabId) {
   try { await sendToContent(tabId, { type: 'PING' }); }
   catch (_) {
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+    await chrome.scripting.executeScript({ target: { tabId }, files: chrome.runtime.getManifest().content_scripts[0].js });
     await delay(300);
   }
 }
