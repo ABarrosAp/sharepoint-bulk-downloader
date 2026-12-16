@@ -127,6 +127,9 @@ const SYSTEM_FOLDERS = new Set(['Forms', '_catalogs', '_cts']);
 // Margem de segurança antes de renovar o form digest (ms).
 const DIGEST_SAFETY_MARGIN_MS = 60 * 1000;
 
+// Intervalo mínimo entre chamadas à API, para não atingir o limite do SharePoint.
+const MIN_REQUEST_INTERVAL_MS = 1000;
+
 const LIST_VIEW_XML =
   '<View>' +
     '<Query><OrderBy><FieldRef Name="ID" Ascending="TRUE"/></OrderBy></Query>' +
@@ -135,24 +138,38 @@ const LIST_VIEW_XML =
       '<FieldRef Name="FileRef"/>' +
       '<FieldRef Name="FSObjType"/>' +
       '<FieldRef Name="File_x0020_Size"/>' +
+      '<FieldRef Name="UniqueId"/>' +
     '</ViewFields>' +
     `<RowLimit Paged="TRUE">${LIST_PAGE_SIZE}</RowLimit>` +
   '</View>';
+
+let nextRequestAt = 0;
+
+/** Espera a vez da próxima chamada. Cada chamada reserva o seu horário. */
+async function waitForRequestSlot() {
+  const now = Date.now();
+  const startAt = Math.max(now, nextRequestAt);
+  nextRequestAt = startAt + MIN_REQUEST_INTERVAL_MS;
+  if (startAt > now) await new Promise(resolve => setTimeout(resolve, startAt - now));
+}
 
 /**
  * fetch() com a sessão do navegador e tratamento de erro padronizado.
  * Retorna o JSON da resposta.
  */
 async function spFetchJson(url, options = {}) {
+  await waitForRequestSlot();
   const response = await fetch(url, {
     credentials: 'include',
     ...options,
     headers: { 'Accept': 'application/json;odata=nometadata', ...(options.headers || {}) }
   });
 
+  Throttle.assertNotThrottled(response);
+
   if (response.status === 403 || response.status === 401) {
     throw new Error(
-      `Acesso negado (${response.status}). Verifique se você tem permissão para acessar esta pasta. ` +
+      `Acesso negado (${response.status}). Verifique se você tem permissão para acessar este conteúdo. ` +
       `URL da API: ${url}`
     );
   }
@@ -267,6 +284,8 @@ async function listFilesRecursive(siteUrl, origin, folderServerPath, localBasePa
       if (progressCallback) progressCallback({ type: 'error', message: err.message });
       // Propaga o erro para o primeiro nível (pasta raiz) para que o app mostre
       if (serverPath === folderServerPath) throw err;
+      // Bloqueado: seguir para as próximas subpastas só prolongaria o bloqueio
+      if (err instanceof Throttle.ThrottledError) throw err;
       return; // Subpastas com erro: pula e continua
     }
 
@@ -284,7 +303,9 @@ async function listFilesRecursive(siteUrl, origin, folderServerPath, localBasePa
         name: row.FileLeafRef,
         url: `${origin}${row.FileRef}`,
         localPath: itemLocalPath,
-        size: parseInt(row.File_x0020_Size, 10) || 0
+        size: parseInt(row.File_x0020_Size, 10) || 0,
+        listId: library.id,
+        uniqueId: normalizeGuid(row.UniqueId)
       });
     }
 
@@ -299,6 +320,80 @@ async function listFilesRecursive(siteUrl, origin, folderServerPath, localBasePa
 
   await processFolder(folderServerPath, localBasePath);
   return files;
+}
+
+/**
+ * Transcrições das gravações (Stream no SharePoint).
+ *
+ * Usa /_api/v2.1/drives/{drive}/items/{item}/media/transcripts, o mesmo recurso
+ * consultado pelo player. Não é documentado pela Microsoft e pode mudar.
+ */
+
+function normalizeGuid(guid) {
+  return String(guid || '').replace(/[{}]/g, '').toLowerCase();
+}
+
+/**
+ * GUID para os 16 bytes do formato .NET: os três primeiros grupos são
+ * little-endian, os dois últimos ficam na ordem em que são escritos.
+ */
+function guidToBytes(guid) {
+  const groups = normalizeGuid(guid).split('-').map(group => group.match(/../g));
+  return groups
+    .flatMap((pairs, index) => (index < 3 ? pairs.reverse() : pairs))
+    .map(hex => parseInt(hex, 16));
+}
+
+/** ID do drive: "b!" + base64url(site + web + biblioteca). */
+function buildDriveId(siteId, webId, listId) {
+  const bytes = [siteId, webId, listId].flatMap(guidToBytes);
+  return 'b!' + btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+// O drive é o mesmo para todos os arquivos da biblioteca: calcula uma vez só.
+const driveIdCache = new Map();
+
+async function getDriveId(siteUrl, listId) {
+  const key = `${siteUrl}|${listId}`;
+  if (!driveIdCache.has(key)) {
+    const [site, web] = await Promise.all([
+      spFetchJson(`${siteUrl}/_api/site?$select=Id`),
+      spFetchJson(`${siteUrl}/_api/web?$select=Id`)
+    ]);
+    driveIdCache.set(key, buildDriveId(site.Id, web.Id, listId));
+  }
+  return driveIdCache.get(key);
+}
+
+/**
+ * Baixa todas as transcrições de uma gravação.
+ * Lista vazia = gravação sem transcrição. Qualquer falha de acesso lança erro,
+ * para nunca ser confundida com "sem transcrição".
+ */
+async function fetchTranscripts(siteUrl, listId, uniqueId) {
+  const driveId = await getDriveId(siteUrl, listId);
+  const collectionUrl = `${siteUrl}/_api/v2.1/drives/${driveId}/items/${uniqueId}/media/transcripts`;
+  const { value } = await spFetchJson(collectionUrl);
+  if (!Array.isArray(value)) throw new Error('Resposta inesperada do SharePoint ao listar transcrições.');
+
+  const transcripts = [];
+  for (const item of value) {
+    transcripts.push({
+      language: item.languageTag || '',
+      isDefault: Boolean(item.isDefault),
+      content: await spFetchJson(`${collectionUrl}/${encodeURIComponent(item.id)}/content?format=json`)
+    });
+  }
+  return transcripts;
+}
+
+function toErrorResponse(err) {
+  return {
+    success: false,
+    error: err.message,
+    throttled: err instanceof Throttle.ThrottledError,
+    retryAfterSeconds: err.retryAfterSeconds ?? null
+  };
 }
 
 // Escuta mensagens do popup/app
@@ -325,7 +420,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
     )
       .then(files => sendResponse({ success: true, files }))
-      .catch(err => sendResponse({ success: false, error: err.message }));
+      .catch(err => sendResponse(toErrorResponse(err)));
+
+    return true; // resposta assíncrona
+
+  } else if (message.type === 'FETCH_TRANSCRIPTS') {
+    fetchTranscripts(message.siteUrl, message.listId, message.uniqueId)
+      .then(transcripts => sendResponse({ success: true, transcripts }))
+      .catch(err => sendResponse(toErrorResponse(err)));
 
     return true; // resposta assíncrona
   }

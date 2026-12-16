@@ -11,7 +11,7 @@
   <header>
     <div class="header-inner">
       <h1>SharePoint Bulk Downloader</h1>
-      <span class="version">v2.0</span>
+      <span class="version" id="app-version"></span>
     </div>
   </header>
 
@@ -77,6 +77,30 @@
       <!-- Opções -->
       <section class="card">
         <h2>Opções</h2>
+
+        <fieldset id="download-mode" class="form-group">
+          <legend class="field-label">O que baixar:</legend>
+          <div class="checkbox-row">
+            <input type="radio" name="download-mode" id="mode-files" value="files" checked>
+            <label for="mode-files">Arquivos</label>
+          </div>
+          <div class="checkbox-row">
+            <input type="radio" name="download-mode" id="mode-transcripts" value="transcripts">
+            <label for="mode-transcripts">Somente transcrições (gravações)</label>
+          </div>
+
+          <div id="transcript-options" class="sub-options hidden">
+            <div class="checkbox-row">
+              <input type="checkbox" name="transcript-format" id="format-vtt" value="vtt" checked>
+              <label for="format-vtt">.vtt (legenda, com tempos)</label>
+            </div>
+            <div class="checkbox-row">
+              <input type="checkbox" name="transcript-format" id="format-txt" value="txt" checked>
+              <label for="format-txt">.txt (texto corrido)</label>
+            </div>
+            <p class="hint">Os vídeos não são baixados. Gravações sem transcrição aparecem no relatório.</p>
+          </div>
+        </fieldset>
 
         <div class="form-group">
           <label class="field-label" for="local-folder">Subpasta de organização:</label>
@@ -200,12 +224,19 @@
         <div class="tab-pane" id="tab-queue">
           <div class="tab-toolbar">
             <div>
-              <strong id="file-count">0</strong> arquivo(s)
+              <strong id="selected-count">0</strong> de <span id="file-count">0</span> selecionado(s)
               <span id="total-size" class="hint"></span>
             </div>
             <button id="btn-start" class="btn-success" disabled>Iniciar Downloads</button>
           </div>
-          <div class="file-list" id="file-list"></div>
+          <fieldset id="queue-selection" class="queue-selection">
+            <div class="tab-toolbar">
+              <input type="text" id="file-filter" placeholder="Filtrar por nome ou pasta" aria-label="Filtrar por nome ou pasta">
+              <button id="btn-select-all"  class="btn-outline btn-sm" title="Marca tudo o que combina com o filtro">Marcar todos</button>
+              <button id="btn-select-none" class="btn-outline btn-sm" title="Desmarca tudo o que combina com o filtro">Desmarcar todos</button>
+            </div>
+            <div class="file-list" id="file-list"></div>
+          </fieldset>
         </div>
 
         <!-- Aba: Concluídos -->
@@ -242,6 +273,8 @@
   </footer>
 
 </div>
+<script src="throttle.js"></script>
+<script src="transcripts.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
